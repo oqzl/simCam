@@ -1,5 +1,6 @@
 @preconcurrency import CoreImage
 import Darwin
+import os
 import XCTest
 @testable import SimCamCore
 
@@ -9,7 +10,14 @@ final class FrameServerTests: XCTestCase {
         let solidGreen = CIImage(color: CIColor(red: 0, green: 1, blue: 0, alpha: 1))
             .cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))
         let source = FixtureFrameSource(image: solidGreen)
-        let server = FrameServer(socketPath: socketPath, source: source)
+        let observedCounts = OSAllocatedUnfairLock<[Int]>(initialState: [])
+        let server = FrameServer(
+            socketPath: socketPath,
+            source: source,
+            onClientCountChanged: { count in
+                observedCounts.withLock { $0.append(count) }
+            }
+        )
 
         try server.start()
         defer { server.stop() }
@@ -41,8 +49,12 @@ final class FrameServerTests: XCTestCase {
         XCTAssertLessThan(payload[center + 2], 10)      // R
         XCTAssertEqual(payload[center + 3], 255)        // A
 
+        XCTAssertEqual(server.activeClientCount, 1)
+
         server.stop()
         XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
+        XCTAssertEqual(server.activeClientCount, 0)
+        XCTAssertEqual(observedCounts.withLock { $0 }, [1, 0])
     }
 
     private func connectUnixSocket(path: String) throws -> Int32 {

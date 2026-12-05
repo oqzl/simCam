@@ -14,18 +14,25 @@ public final class FrameServer: Sendable {
     private let source: any FrameSource
     private let codec: WireCodec
     private let compositor: FrameCompositor
+    private let onClientCountChanged: (@Sendable (Int) -> Void)?
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    public var activeClientCount: Int {
+        state.withLock { $0.clientFDs.count }
+    }
 
     public init(
         socketPath: String,
         source: any FrameSource,
         codec: WireCodec = WireCodec(),
-        compositor: FrameCompositor = FrameCompositor()
+        compositor: FrameCompositor = FrameCompositor(),
+        onClientCountChanged: (@Sendable (Int) -> Void)? = nil
     ) {
         self.socketPath = socketPath
         self.source = source
         self.codec = codec
         self.compositor = compositor
+        self.onClientCountChanged = onClientCountChanged
     }
 
     deinit {
@@ -48,13 +55,14 @@ public final class FrameServer: Sendable {
     }
 
     public func stop() {
-        let (listenFD, clients) = state.withLock { state -> (Int32, [Int32]) in
+        let (listenFD, clients, hadClients) = state.withLock { state -> (Int32, [Int32], Bool) in
             state.isStopped = true
             let lfd = state.listenFD
             state.listenFD = -1
             let cfds = Array(state.clientFDs)
+            let had = !cfds.isEmpty
             state.clientFDs.removeAll()
-            return (lfd, cfds)
+            return (lfd, cfds, had)
         }
 
         if listenFD >= 0 {
@@ -66,6 +74,9 @@ public final class FrameServer: Sendable {
             Darwin.close(clientFD)
         }
         Darwin.unlink(socketPath)
+        if hadClients {
+            onClientCountChanged?(0)
+        }
     }
 
     private func acceptLoop(listenFD: Int32) {
@@ -76,16 +87,17 @@ public final class FrameServer: Sendable {
                 break
             }
 
-            let stopped = state.withLock { state -> Bool in
-                if state.isStopped { return true }
+            let (stopped, newCount) = state.withLock { state -> (Bool, Int) in
+                if state.isStopped { return (true, 0) }
                 state.clientFDs.insert(clientFD)
-                return false
+                return (false, state.clientFDs.count)
             }
             if stopped {
                 Darwin.close(clientFD)
                 break
             }
 
+            onClientCountChanged?(newCount)
             SocketIO.suppressSignalPipe(clientFD)
             Thread.detachNewThread { [weak self] in
                 self?.serveClient(fd: clientFD)
@@ -95,12 +107,14 @@ public final class FrameServer: Sendable {
 
     private func serveClient(fd: Int32) {
         defer {
-            let shouldClose = state.withLock { state in
-                state.clientFDs.remove(fd) != nil
+            let (removed, remainingCount) = state.withLock { state -> (Bool, Int) in
+                let didRemove = state.clientFDs.remove(fd) != nil
+                return (didRemove, state.clientFDs.count)
             }
-            if shouldClose {
+            if removed {
                 Darwin.shutdown(fd, SHUT_RDWR)
                 Darwin.close(fd)
+                onClientCountChanged?(remainingCount)
             }
         }
 

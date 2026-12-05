@@ -82,6 +82,19 @@ public final class CameraCaptureService: NSObject, FrameSource, AVCaptureVideoDa
         latestImageLock.withLockUnchecked { $0 }
     }
 
+    public func authorizationStatus() -> CameraAuthorizationState {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            return .authorized
+        case .notDetermined:
+            return .notDetermined
+        case .denied, .restricted:
+            return .denied
+        @unknown default:
+            return .denied
+        }
+    }
+
     public func startCapture(deviceID: String) async throws {
         let authorized = await ensureCameraPermission()
         guard authorized else {

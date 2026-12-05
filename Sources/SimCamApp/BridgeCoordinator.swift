@@ -34,6 +34,9 @@ final class BridgeCoordinator {
         static let selectedCameraID = "selectedCameraUniqueID"
         static let selectedCameraName = "selectedCameraLocalizedName"
         static let selectedCameraKind = "selectedCameraKind"
+        static let selectedSimulatorUDID = "selectedSimulatorUDID"
+        static let selectedSimulatorName = "selectedSimulatorName"
+        static let selectedSimulatorRuntime = "selectedSimulatorRuntime"
     }
 
     private let logger = Logger(subsystem: SimCamConfig.bundleIdentifier, category: "bridge")
@@ -49,8 +52,11 @@ final class BridgeCoordinator {
 
     private(set) var availableCameras: [CameraDescriptor] = []
     private(set) var cameraSelection: CameraSelectionState
+    private(set) var cameraAuthorization: CameraAuthorizationState = .notDetermined
     private(set) var bootedSimulators: [SimDevice] = []
+    private(set) var simulatorSelection: SimulatorSelectionState
     private(set) var connectedSimulator: SimDevice?
+    private(set) var activeClientCount = 0
     private(set) var lastError: String?
     private(set) var isBusy = false
 
@@ -97,6 +103,19 @@ final class BridgeCoordinator {
             self.cameraSelection = CameraSelectionState()
         }
 
+        if let savedSimUDID = defaults.string(forKey: DefaultsKey.selectedSimulatorUDID),
+           let savedSimName = defaults.string(forKey: DefaultsKey.selectedSimulatorName) {
+            let savedSimRuntime = defaults.string(forKey: DefaultsKey.selectedSimulatorRuntime) ?? ""
+            self.simulatorSelection = SimulatorSelectionState(
+                savedUDID: savedSimUDID,
+                savedName: savedSimName,
+                savedRuntime: savedSimRuntime
+            )
+        } else {
+            self.simulatorSelection = SimulatorSelectionState()
+        }
+
+        self.cameraAuthorization = self.cameraService.authorizationStatus()
         self.frameSource = SwitchingFrameSource(
             fixtureSource: self.fixtureSource,
             cameraService: self.cameraService
@@ -109,46 +128,24 @@ final class BridgeCoordinator {
         }
     }
 
-    var statusSummary: String {
-        if isFixtureMode {
-            if fixtureSource == nil {
-                return "Status: Fixture image failed to load"
-            }
-            if let sim = connectedSimulator {
-                return "Status: Streaming fixture → \(sim.name)"
-            }
-            return "Status: Diagnostic fixture mode (idle)"
-        }
-
-        switch cameraSelection.status {
-        case .unselected:
-            if let sim = connectedSimulator {
-                return "Status: Connected to \(sim.name) (select a camera)"
-            }
-            return "Status: Idle"
-        case let .disconnected(_, deviceName, _):
-            return "Status: Disconnected (\(deviceName) — no fallback)"
-        case let .connected(camera):
-            if let sim = connectedSimulator {
-                return "Status: \(camera.localizedName) → \(sim.name)"
-            }
-            return "Status: Ready (\(camera.localizedName))"
-        }
+    var bridgeStatus: BridgeStatus {
+        BridgeStatus.resolve(
+            isFixtureMode: isFixtureMode,
+            hasValidFixture: fixtureSource != nil,
+            cameraAuthorization: cameraAuthorization,
+            cameraStatus: cameraSelection.status,
+            connectedSimulatorName: connectedSimulator?.name,
+            activeClientCount: activeClientCount
+        )
     }
 
-    var statusSymbolName: String {
+    var canConnect: Bool {
+        guard !isBusy, connectedSimulator == nil else { return false }
+        guard simulatorSelection.availableDevice != nil else { return false }
         if isFixtureMode {
-            if fixtureSource == nil { return "video.slash" }
-            return connectedSimulator != nil ? "video.fill" : "video"
+            return fixtureSource != nil
         }
-        switch cameraSelection.status {
-        case .disconnected:
-            return "video.slash"
-        case .connected:
-            return connectedSimulator != nil ? "video.fill" : "video"
-        case .unselected:
-            return "video"
-        }
+        return cameraSelection.activeDevice != nil && cameraAuthorization != .denied
     }
 
     func refreshAll() async {
@@ -157,6 +154,7 @@ final class BridgeCoordinator {
     }
 
     func refreshCameras() async {
+        cameraAuthorization = cameraService.authorizationStatus()
         guard !isFixtureMode else {
             onStateChange?()
             return
@@ -186,6 +184,7 @@ final class BridgeCoordinator {
         do {
             let devices = try await simulatorDiscovery.bootedIPhones()
             bootedSimulators = devices
+            simulatorSelection.reconcile(bootedDevices: devices)
 
             if let connected = connectedSimulator,
                !devices.contains(where: { $0.udid == connected.udid }) {
@@ -205,6 +204,7 @@ final class BridgeCoordinator {
         guard !isFixtureMode else { return }
 
         lastError = nil
+        cameraAuthorization = cameraService.authorizationStatus()
         cameraSelection.select(device)
         defaults.set(device.uniqueID, forKey: DefaultsKey.selectedCameraID)
         defaults.set(device.localizedName, forKey: DefaultsKey.selectedCameraName)
@@ -214,6 +214,25 @@ final class BridgeCoordinator {
             await startCameraCaptureIfNeeded(device: device)
         }
         onStateChange?()
+    }
+
+    func selectSimulator(_ device: SimDevice) async {
+        lastError = nil
+        simulatorSelection.select(device)
+        defaults.set(device.udid, forKey: DefaultsKey.selectedSimulatorUDID)
+        defaults.set(device.name, forKey: DefaultsKey.selectedSimulatorName)
+        defaults.set(device.runtime, forKey: DefaultsKey.selectedSimulatorRuntime)
+
+        if let connected = connectedSimulator, connected.udid != device.udid {
+            await connectSimulator(device)
+        } else {
+            onStateChange?()
+        }
+    }
+
+    func connectSelectedSimulator() async {
+        guard let target = simulatorSelection.availableDevice else { return }
+        await connectSimulator(target)
     }
 
     func connectSimulator(_ device: SimDevice) async {
@@ -236,17 +255,40 @@ final class BridgeCoordinator {
             return
         }
 
+        if !isFixtureMode, let activeCamera = cameraSelection.activeDevice {
+            let started = await startCameraCaptureIfNeeded(device: activeCamera)
+            cameraAuthorization = cameraService.authorizationStatus()
+            if !started {
+                return
+            }
+        } else if !isFixtureMode {
+            lastError = "カメラを選択してください。"
+            return
+        }
+
         // Tear down existing server before switching simulators.
         frameServer?.stop()
         frameServer = nil
-        frameSource.setLiveCaptureAllowed(false)
-        cameraService.stopCapture()
+        activeClientCount = 0
 
         let socketPath = SimCamConfig.socketPath(forUDID: device.udid)
-        let server = FrameServer(socketPath: socketPath, source: frameSource)
+        let server = FrameServer(
+            socketPath: socketPath,
+            source: frameSource,
+            onClientCountChanged: { [weak self] count in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.activeClientCount = count
+                    self.onStateChange?()
+                }
+            }
+        )
+
         do {
             try server.start()
         } catch {
+            frameSource.setLiveCaptureAllowed(false)
+            cameraService.stopCapture()
             lastError = "Failed to start frame socket server."
             logger.error("FrameServer start failed: \(String(describing: error), privacy: .public)")
             return
@@ -261,14 +303,14 @@ final class BridgeCoordinator {
             )
             frameServer = server
             connectedSimulator = device
+            activeClientCount = server.activeClientCount
             logger.info("Connected simulator \(device.name, privacy: .public) (\(device.udid, privacy: .public))")
-
-            if !isFixtureMode, let activeCamera = cameraSelection.activeDevice {
-                await startCameraCaptureIfNeeded(device: activeCamera)
-            }
         } catch {
             server.stop()
+            frameSource.setLiveCaptureAllowed(false)
+            cameraService.stopCapture()
             connectedSimulator = nil
+            activeClientCount = 0
             lastError = String(describing: error)
             logger.error("Simulator connect failed: \(String(describing: error), privacy: .public)")
         }
@@ -280,6 +322,7 @@ final class BridgeCoordinator {
         frameServer?.stop()
         frameServer = nil
         connectedSimulator = nil
+        activeClientCount = 0
         await simulatorEnv.disconnect()
         onStateChange?()
     }
@@ -291,21 +334,27 @@ final class BridgeCoordinator {
         frameServer?.stop()
         frameServer = nil
         connectedSimulator = nil
+        activeClientCount = 0
         simulatorEnv.disconnectSync()
     }
 
     // MARK: - Private
 
-    private func startCameraCaptureIfNeeded(device: CameraDescriptor) async {
+    @discardableResult
+    private func startCameraCaptureIfNeeded(device: CameraDescriptor) async -> Bool {
         do {
             try await cameraService.startCapture(deviceID: device.uniqueID)
+            cameraAuthorization = cameraService.authorizationStatus()
             frameSource.setLiveCaptureAllowed(true)
             lastError = nil
+            return true
         } catch {
+            cameraAuthorization = cameraService.authorizationStatus()
             frameSource.setLiveCaptureAllowed(false)
             cameraService.stopCapture()
             lastError = String(describing: error)
             logger.error("Camera capture start failed: \(String(describing: error), privacy: .public)")
+            return false
         }
     }
 

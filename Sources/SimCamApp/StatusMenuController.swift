@@ -39,39 +39,51 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
 
     private func updateStatusButton() {
         guard let button = statusItem.button else { return }
-        let symbolName = coordinator.statusSymbolName
-        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: SimCamConfig.appName) {
+        let status = coordinator.bridgeStatus
+        if let image = NSImage(systemSymbolName: status.symbolName, accessibilityDescription: SimCamConfig.appName) {
             image.isTemplate = true
             button.image = image
         } else {
             button.title = SimCamConfig.appName
         }
-        button.toolTip = coordinator.statusSummary
+        button.toolTip = status.displayText
     }
 
     private func rebuildMenu() {
         menu.removeAllItems()
 
-        let statusLine = NSMenuItem(title: coordinator.statusSummary, action: nil, keyEquivalent: "")
+        let status = coordinator.bridgeStatus
+        let statusLine = NSMenuItem(title: "状態: \(status.displayText)", action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
 
+        if coordinator.connectedSimulator != nil {
+            let restartHint = NSMenuItem(title: "アプリを再起動して反映してください", action: nil, keyEquivalent: "")
+            restartHint.isEnabled = false
+            menu.addItem(restartHint)
+        }
+
         if let error = coordinator.lastError {
-            let errorItem = NSMenuItem(title: "Error: \(error)", action: nil, keyEquivalent: "")
+            let errorItem = NSMenuItem(title: "詳細: \(error)", action: nil, keyEquivalent: "")
             errorItem.isEnabled = false
             menu.addItem(errorItem)
         }
 
         menu.addItem(.separator())
 
-        if !coordinator.isFixtureMode {
-            let cameraHeader = NSMenuItem(title: "Camera", action: nil, keyEquivalent: "")
+        if coordinator.isFixtureMode {
+            let fixtureLine = NSMenuItem(title: "入力: 診断用固定画像", action: nil, keyEquivalent: "")
+            fixtureLine.isEnabled = false
+            menu.addItem(fixtureLine)
+            menu.addItem(.separator())
+        } else {
+            let cameraHeader = NSMenuItem(title: "カメラ", action: nil, keyEquivalent: "")
             cameraHeader.isEnabled = false
             menu.addItem(cameraHeader)
 
             if case let .disconnected(_, deviceName, _) = coordinator.cameraSelection.status {
                 let missingItem = NSMenuItem(
-                    title: "\(deviceName) (Disconnected — waiting)",
+                    title: "\(deviceName)（未検出・自動切替なし）",
                     action: nil,
                     keyEquivalent: ""
                 )
@@ -81,13 +93,14 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
             }
 
             if coordinator.availableCameras.isEmpty {
-                let emptyItem = NSMenuItem(title: "No cameras available", action: nil, keyEquivalent: "")
+                let emptyItem = NSMenuItem(title: "カメラが見つかりません", action: nil, keyEquivalent: "")
                 emptyItem.isEnabled = false
                 menu.addItem(emptyItem)
             } else {
                 for camera in coordinator.availableCameras {
+                    let title = cameraTitle(for: camera)
                     let item = NSMenuItem(
-                        title: camera.localizedName,
+                        title: title,
                         action: #selector(didSelectCamera(_:)),
                         keyEquivalent: ""
                     )
@@ -101,12 +114,20 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        let simHeader = NSMenuItem(title: "iPhone Simulator", action: nil, keyEquivalent: "")
+        let simHeader = NSMenuItem(title: "Simulator", action: nil, keyEquivalent: "")
         simHeader.isEnabled = false
         menu.addItem(simHeader)
 
+        if case let .unavailable(_, name, runtime) = coordinator.simulatorSelection.status {
+            let savedLabel = runtime.isEmpty ? name : "\(name) (\(runtime))"
+            let missingSim = NSMenuItem(title: "\(savedLabel)（未起動）", action: nil, keyEquivalent: "")
+            missingSim.isEnabled = false
+            missingSim.state = .mixed
+            menu.addItem(missingSim)
+        }
+
         if coordinator.bootedSimulators.isEmpty {
-            let emptyItem = NSMenuItem(title: "No booted iPhone simulators", action: nil, keyEquivalent: "")
+            let emptyItem = NSMenuItem(title: "起動済みの iPhone Simulator がありません", action: nil, keyEquivalent: "")
             emptyItem.isEnabled = false
             menu.addItem(emptyItem)
         } else {
@@ -119,30 +140,35 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
                 item.target = self
                 item.representedObject = sim
                 item.isEnabled = !coordinator.isBusy
-                item.state = (coordinator.connectedSimulator?.udid == sim.udid) ? .on : .off
+                item.state = (coordinator.simulatorSelection.selectedUDID == sim.udid) ? .on : .off
                 menu.addItem(item)
             }
         }
 
-        if coordinator.connectedSimulator != nil {
-            let hintItem = NSMenuItem(title: "Relaunch simulator app to apply", action: nil, keyEquivalent: "")
-            hintItem.isEnabled = false
-            menu.addItem(hintItem)
-        }
-
         menu.addItem(.separator())
 
-        let disconnectItem = NSMenuItem(
-            title: "Disconnect Simulator",
-            action: #selector(didClickDisconnect(_:)),
-            keyEquivalent: ""
-        )
-        disconnectItem.target = self
-        disconnectItem.isEnabled = (coordinator.connectedSimulator != nil && !coordinator.isBusy)
-        menu.addItem(disconnectItem)
+        if coordinator.connectedSimulator != nil {
+            let disconnectItem = NSMenuItem(
+                title: "切断",
+                action: #selector(didClickDisconnect(_:)),
+                keyEquivalent: ""
+            )
+            disconnectItem.target = self
+            disconnectItem.isEnabled = !coordinator.isBusy
+            menu.addItem(disconnectItem)
+        } else {
+            let connectItem = NSMenuItem(
+                title: "接続",
+                action: #selector(didClickConnect(_:)),
+                keyEquivalent: ""
+            )
+            connectItem.target = self
+            connectItem.isEnabled = coordinator.canConnect
+            menu.addItem(connectItem)
+        }
 
         let refreshItem = NSMenuItem(
-            title: "Refresh Devices",
+            title: "更新",
             action: #selector(didClickRefresh(_:)),
             keyEquivalent: "r"
         )
@@ -152,12 +178,23 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
-            title: "Quit SimCam",
+            title: "終了",
             action: #selector(didClickQuit(_:)),
             keyEquivalent: "q"
         )
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    private func cameraTitle(for camera: CameraDescriptor) -> String {
+        switch camera.kind {
+        case .builtIn:
+            return "MacBook内蔵カメラ（\(camera.localizedName)）"
+        case .continuity:
+            return "\(camera.localizedName)（連係カメラ）"
+        case .external:
+            return camera.localizedName
+        }
     }
 
     // MARK: - Actions
@@ -172,7 +209,13 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     @objc private func didSelectSimulator(_ sender: NSMenuItem) {
         guard let simulator = sender.representedObject as? SimDevice else { return }
         Task { [weak self] in
-            await self?.coordinator.connectSimulator(simulator)
+            await self?.coordinator.selectSimulator(simulator)
+        }
+    }
+
+    @objc private func didClickConnect(_ sender: NSMenuItem) {
+        Task { [weak self] in
+            await self?.coordinator.connectSelectedSimulator()
         }
     }
 
