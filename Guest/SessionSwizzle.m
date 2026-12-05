@@ -36,6 +36,12 @@ static const void *kMetadataTypesKey = &kMetadataTypesKey;
 static const void *kSessionInputsKey = &kSessionInputsKey;
 static const void *kSessionOutputsKey = &kSessionOutputsKey;
 static const void *kSessionRunningKey = &kSessionRunningKey;
+static const void *kFakeInputPortKey = &kFakeInputPortKey;
+static const void *kPortInputKey = &kPortInputKey;
+static const void *kPortDeviceKey = &kPortDeviceKey;
+static const void *kConnRotationAngleKey = &kConnRotationAngleKey;
+static const void *kPreviewConnectionKey = &kPreviewConnectionKey;
+static const void *kPreviewIsPreviewingKey = &kPreviewIsPreviewingKey;
 
 // Installs a benign forwardInvocation/methodSignatureForSelector net on a fake class so any
 // selector with no IMP anywhere resolves to a nil/zero return instead of crashing. Defined later.
@@ -48,6 +54,7 @@ static IMP fauxOriginalInputDevice;
 static IMP fauxOriginalPreviewSetSession;
 static IMP fauxOriginalPreviewSetSessionNoConn;
 static IMP fauxOriginalPreviewInitWithSession;
+static IMP fauxOriginalPreviewInitWithSessionNoConn;
 
 static os_log_t fauxSessionLog(void) {
     static os_log_t log;
@@ -841,6 +848,13 @@ static void fauxConnectionSetBool(id self, SEL _cmd, BOOL v) { }
 
 static const void *kConnPreviewLayerKey = &kConnPreviewLayerKey;
 static id fauxConnectionVideoPreviewLayer(id self, SEL _cmd) { return objc_getAssociatedObject(self, kConnPreviewLayerKey); }
+static double fauxConnectionGetRotationAngle(id self, SEL _cmd) {
+    NSNumber *angle = objc_getAssociatedObject(self, kConnRotationAngleKey);
+    return angle ? angle.doubleValue : 0.0;
+}
+static void fauxConnectionSetRotationAngle(id self, SEL _cmd, double angle) {
+    objc_setAssociatedObject(self, kConnRotationAngleKey, @(angle), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 
 // Safety net: any selector NOT explicitly overridden (and not a real-superclass method) resolves
 // to a benign nil/zero return instead of crashing. (Inherited real methods still dispatch normally;
@@ -871,8 +885,8 @@ static Class fauxConnectionClass(void) {
         class_addMethod(connectionClass, @selector(videoOrientation), (IMP)fauxConnectionVideoOrientation, "q@:");
         class_addMethod(connectionClass, @selector(setVideoOrientation:), (IMP)fauxConnectionSetLong, "v@:q");
         class_addMethod(connectionClass, @selector(isVideoOrientationSupported), (IMP)fauxConnectionYes, "B@:");
-        class_addMethod(connectionClass, @selector(videoRotationAngle), (IMP)fauxConnectionZeroDouble, "d@:");
-        class_addMethod(connectionClass, @selector(setVideoRotationAngle:), (IMP)fauxConnectionSetDouble, "v@:d");
+        class_addMethod(connectionClass, @selector(videoRotationAngle), (IMP)fauxConnectionGetRotationAngle, "d@:");
+        class_addMethod(connectionClass, @selector(setVideoRotationAngle:), (IMP)fauxConnectionSetRotationAngle, "v@:d");
         class_addMethod(connectionClass, @selector(isVideoRotationAngleSupported:), (IMP)fauxConnectionYesArg, "B@:d");
         class_addMethod(connectionClass, @selector(isVideoMirrored), (IMP)fauxConnectionNo, "B@:");
         class_addMethod(connectionClass, @selector(setVideoMirrored:), (IMP)fauxConnectionSetBool, "v@:B");
@@ -896,6 +910,60 @@ static Class fauxConnectionClass(void) {
         fauxInstallForwardingNet(connectionClass);
     });
     return connectionClass;
+}
+
+// Synthetic AVCaptureInputPort for manual-connection apps (e.g. sessionWithNoConnection +
+// AVCaptureConnection(inputPort:videoPreviewLayer:)). Real AVFoundation graph methods are
+// intercepted so zeroed superclass ivars are never dereferenced.
+static id fauxPortInput(id self, SEL _cmd) { return objc_getAssociatedObject(self, kPortInputKey); }
+static NSString *fauxPortMediaType(id self, SEL _cmd) { return AVMediaTypeVideo; }
+static NSString *fauxPortSourceDeviceType(id self, SEL _cmd) { return AVCaptureDeviceTypeBuiltInWideAngleCamera; }
+static NSInteger fauxPortSourceDevicePosition(id self, SEL _cmd) {
+    id device = objc_getAssociatedObject(self, kPortDeviceKey);
+    return device ? FauxFakeDevicePosition(device) : AVCaptureDevicePositionBack;
+}
+static CMClockRef fauxPortClock(id self, SEL _cmd) { return CMClockGetHostTimeClock(); }
+static NSString *fauxPortDescription(id self, SEL _cmd) { return @"<FauxCaptureInputPort video>"; }
+
+static Class fauxInputPortClass(void) {
+    static Class portClass;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class superClass = objc_getClass("AVCaptureInputPort");
+        if (!superClass) return;
+        portClass = objc_getClass("FauxCaptureInputPort");
+        if (portClass) return;
+        portClass = objc_allocateClassPair(superClass, "FauxCaptureInputPort", 0);
+        if (!portClass) return;
+        class_addMethod(portClass, @selector(input), (IMP)fauxPortInput, "@@:");
+        class_addMethod(portClass, @selector(mediaType), (IMP)fauxPortMediaType, "@@:");
+        class_addMethod(portClass, @selector(isEnabled), (IMP)fauxConnectionYes, "B@:");
+        class_addMethod(portClass, @selector(setEnabled:), (IMP)fauxConnectionSetBool, "v@:B");
+        class_addMethod(portClass, @selector(sourceDeviceType), (IMP)fauxPortSourceDeviceType, "@@:");
+        class_addMethod(portClass, @selector(sourceDevicePosition), (IMP)fauxPortSourceDevicePosition, "q@:");
+        class_addMethod(portClass, @selector(clock), (IMP)fauxPortClock, "^{OpaqueCMClock=}@:");
+        class_addMethod(portClass, @selector(formatDescription), (IMP)fauxFakeNullPointer, "^{opaqueCMFormatDescription=}@:");
+        class_addMethod(portClass, @selector(description), (IMP)fauxPortDescription, "@@:");
+        objc_registerClassPair(portClass);
+        fauxInstallForwardingNet(portClass);
+    });
+    return portClass;
+}
+
+static id fauxMakeInputPortForInput(id input) {
+    id existing = objc_getAssociatedObject(input, kFakeInputPortKey);
+    if (existing) return existing;
+    Class cls = fauxInputPortClass();
+    if (!cls) return nil;
+    id port = class_createInstance(cls, 0);
+    if (!port) return nil;
+    objc_setAssociatedObject(port, kPortInputKey, input, OBJC_ASSOCIATION_ASSIGN);
+    id device = objc_getAssociatedObject(input, kFakeInputDeviceKey);
+    if (device) {
+        objc_setAssociatedObject(port, kPortDeviceKey, device, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    objc_setAssociatedObject(input, kFakeInputPortKey, port, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return port;
 }
 
 /// A single shared fake AVCaptureConnection handed to app delegates as the `fromConnection:`
@@ -1077,11 +1145,15 @@ static BOOL fauxInputIsFake(id input) {
     return objc_getAssociatedObject(input, kFakeInputDeviceKey) != nil;
 }
 
-/// A fake AVCaptureDeviceInput has zeroed internals, so the real `-ports` (and the connection-building
-/// that calls it — e.g. AVCaptureVideoPreviewLayer.setSession: → _connectionsForNewVideoPreviewLayer:)
-/// dereferences garbage and crashes. Return no ports for fakes so no real connection graph is built.
+/// A fake AVCaptureDeviceInput has zeroed internals, so the real `-ports` dereferences garbage
+/// and crashes. Return a single synthetic video FauxCaptureInputPort so manual-connection apps
+/// (e.g. sessionWithNoConnection + AVCaptureConnection(inputPort:videoPreviewLayer:)) can wire
+/// their preview layer while all real AVFoundation graph methods remain safely intercepted.
 static id fauxInputPorts(id self, SEL _cmd) {
-    if (fauxInputIsFake(self)) return @[];
+    if (fauxInputIsFake(self)) {
+        id port = fauxMakeInputPortForInput(self);
+        return port ? @[port] : @[];
+    }
     if (fauxOriginalInputPorts) return ((id (*)(id, SEL))fauxOriginalInputPorts)(self, _cmd);
     return @[];
 }
@@ -1206,12 +1278,81 @@ static BOOL fauxSessionIsRunning(id self, SEL _cmd) {
     return [(NSNumber *)objc_getAssociatedObject(self, kSessionRunningKey) boolValue];
 }
 
+static void fauxPreviewSetPreviewing(id layer, BOOL previewing) {
+    if (!layer) return;
+    void (^apply)(void) = ^{
+        NSNumber *current = objc_getAssociatedObject(layer, kPreviewIsPreviewingKey);
+        if (current.boolValue == previewing) return;
+        ((void (*)(id, SEL, NSString *))objc_msgSend)(layer, @selector(willChangeValueForKey:), @"previewing");
+        objc_setAssociatedObject(layer, kPreviewIsPreviewingKey, @(previewing), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ((void (*)(id, SEL, NSString *))objc_msgSend)(layer, @selector(didChangeValueForKey:), @"previewing");
+    };
+    if ([NSThread isMainThread]) {
+        apply();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), apply);
+    }
+}
+
+static BOOL fauxPreviewIsPreviewing(id self, SEL _cmd) {
+    return [(NSNumber *)objc_getAssociatedObject(self, kPreviewIsPreviewingKey) boolValue];
+}
+
+static id fauxPreviewConnection(id self, SEL _cmd) {
+    return objc_getAssociatedObject(self, kPreviewConnectionKey);
+}
+
+static CGRect fauxPreviewLayerRectFromMetadataRect(id self, SEL _cmd, CGRect metadataRect) {
+    CALayer *layer = (CALayer *)self;
+    CGRect bounds = layer.bounds;
+    CGFloat bw = bounds.size.width;
+    CGFloat bh = bounds.size.height;
+    CGFloat fw = (CGFloat)faux_config_width();
+    CGFloat fh = (CGFloat)faux_config_height();
+    if (bw <= 0 || bh <= 0 || fw <= 0 || fh <= 0) {
+        return CGRectZero;
+    }
+
+    AVLayerVideoGravity gravity = AVLayerVideoGravityResizeAspectFill;
+    if ([self respondsToSelector:@selector(videoGravity)]) {
+        AVLayerVideoGravity g = ((AVLayerVideoGravity (*)(id, SEL))objc_msgSend)(self, @selector(videoGravity));
+        if (g) gravity = g;
+    }
+
+    CGFloat vx = 0, vy = 0, vw = bw, vh = bh;
+    if ([gravity isEqualToString:AVLayerVideoGravityResize]) {
+        vw = bw;
+        vh = bh;
+    } else if ([gravity isEqualToString:AVLayerVideoGravityResizeAspect]) {
+        CGFloat scale = MIN(bw / fw, bh / fh);
+        vw = fw * scale;
+        vh = fh * scale;
+        vx = (bw - vw) * 0.5;
+        vy = (bh - vh) * 0.5;
+    } else {
+        // Default: AVLayerVideoGravityResizeAspectFill
+        CGFloat scale = MAX(bw / fw, bh / fh);
+        vw = fw * scale;
+        vh = fh * scale;
+        vx = (bw - vw) * 0.5;
+        vy = (bh - vh) * 0.5;
+    }
+
+    return CGRectMake(
+        vx + metadataRect.origin.x * vw,
+        vy + metadataRect.origin.y * vh,
+        metadataRect.size.width * vw,
+        metadataRect.size.height * vh
+    );
+}
+
 static void fauxSessionStartRunning(id self, SEL _cmd) {
     FauxFramePump *pump = fauxPumpForSession(self);
     NSHashTable *previewLayers = objc_getAssociatedObject(self, kSessionPreviewLayersKey);
     os_log(fauxSessionLog(), "startRunning intercepted pumpExists=%d previewLayers=%lu", pump != nil, (unsigned long)previewLayers.count);
     for (CALayer *previewLayer in previewLayers) {
         [pump registerPreviewLayer:previewLayer];
+        fauxPreviewSetPreviewing(previewLayer, YES);
     }
     [pump start];
     fauxSessionSetRunning(self, YES);
@@ -1230,6 +1371,9 @@ static void fauxPreviewRegister(id layer, id session) {
     FauxFramePump *pump = fauxPumpForSession(session);
     os_log(fauxSessionLog(), "preview registered pumpExists=%d", pump != nil);
     [pump registerPreviewLayer:layer];
+    if (fauxSessionIsRunning(session, @selector(isRunning))) {
+        fauxPreviewSetPreviewing(layer, YES);
+    }
 }
 
 // We do NOT forward setSession: to the real implementation. On the simulator the session has no real
@@ -1238,6 +1382,9 @@ static void fauxPreviewRegister(id layer, id session) {
 // pump overlays its own AVSampleBufferDisplayLayer on the preview layer to show frames. The layer
 // stays a valid object; only the (unused, crash-prone) real wiring is skipped.
 static void fauxPreviewSetSession(id self, SEL _cmd, id session) {
+    if (session && !objc_getAssociatedObject(self, kPreviewConnectionKey)) {
+        objc_setAssociatedObject(self, kPreviewConnectionKey, fauxMakeConnectionWithPreviewLayer(self), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     fauxPreviewRegister(self, session);
 }
 
@@ -1252,6 +1399,21 @@ static id fauxPreviewInitWithSession(id self, SEL _cmd, id session) {
     if (fauxOriginalPreviewInitWithSession) {
         result = ((id (*)(id, SEL, id))fauxOriginalPreviewInitWithSession)(self, _cmd, nil);
     }
+    id layer = result ?: self;
+    if (session && !objc_getAssociatedObject(layer, kPreviewConnectionKey)) {
+        objc_setAssociatedObject(layer, kPreviewConnectionKey, fauxMakeConnectionWithPreviewLayer(layer), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    fauxPreviewRegister(layer, session);
+    return result;
+}
+
+static id fauxPreviewInitWithSessionNoConnection(id self, SEL _cmd, id session) {
+    id result = self;
+    if (fauxOriginalPreviewInitWithSessionNoConn) {
+        result = ((id (*)(id, SEL, id))fauxOriginalPreviewInitWithSessionNoConn)(self, _cmd, nil);
+    } else if (fauxOriginalPreviewInitWithSession) {
+        result = ((id (*)(id, SEL, id))fauxOriginalPreviewInitWithSession)(self, @selector(initWithSession:), nil);
+    }
     fauxPreviewRegister(result ?: self, session);
     return result;
 }
@@ -1259,6 +1421,10 @@ static id fauxPreviewInitWithSession(id self, SEL _cmd, id session) {
 static void fauxSessionStopRunning(id self, SEL _cmd) {
     FauxFramePump *pump = objc_getAssociatedObject(self, kSessionPumpKey);
     if (pump) [pump stop];
+    NSHashTable *previewLayers = objc_getAssociatedObject(self, kSessionPreviewLayersKey);
+    for (CALayer *previewLayer in previewLayers) {
+        fauxPreviewSetPreviewing(previewLayer, NO);
+    }
     fauxSessionSetRunning(self, NO);
 }
 
@@ -1316,10 +1482,13 @@ static void fauxSessionBuildAndRunGraph(id self, SEL _cmd, BOOL skipConfig) {
 
 static void fauxSessionAddConnection(id self, SEL _cmd, id connection) {
     // Real connections don't exist on the simulator; the faux pump already fans out. If the
-    // connection carries a preview layer (NoConnections preview path), register it.
+    // connection carries a preview layer (NoConnections preview path), bind & register it.
     if (connection && [connection respondsToSelector:@selector(videoPreviewLayer)]) {
         id layer = ((id (*)(id, SEL))objc_msgSend)(connection, @selector(videoPreviewLayer));
-        if (layer) fauxPreviewRegister(layer, self);
+        if (layer) {
+            objc_setAssociatedObject(layer, kPreviewConnectionKey, connection, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            fauxPreviewRegister(layer, self);
+        }
     }
 }
 
@@ -1417,9 +1586,14 @@ void FauxInstallCaptureSession(void) {
 
         Class previewClass = objc_getClass("AVCaptureVideoPreviewLayer");
         if (previewClass) {
+            NSString *rectFromRectTypes = [NSString stringWithFormat:@"%s@:%s", @encode(CGRect), @encode(CGRect)];
             fauxOriginalPreviewSetSession = fauxReplaceInstanceMethod(previewClass, @selector(setSession:), (IMP)fauxPreviewSetSession, "v@:@");
             fauxOriginalPreviewSetSessionNoConn = fauxReplaceInstanceMethod(previewClass, @selector(setSessionWithNoConnection:), (IMP)fauxPreviewSetSessionWithNoConnection, "v@:@");
             fauxOriginalPreviewInitWithSession = fauxReplaceInstanceMethod(previewClass, @selector(initWithSession:), (IMP)fauxPreviewInitWithSession, "@@:@");
+            fauxOriginalPreviewInitWithSessionNoConn = fauxReplaceInstanceMethod(previewClass, @selector(initWithSessionWithNoConnection:), (IMP)fauxPreviewInitWithSessionNoConnection, "@@:@");
+            fauxReplaceInstanceMethod(previewClass, @selector(connection), (IMP)fauxPreviewConnection, "@@:");
+            fauxReplaceInstanceMethod(previewClass, @selector(isPreviewing), (IMP)fauxPreviewIsPreviewing, "B@:");
+            fauxReplaceInstanceMethod(previewClass, @selector(layerRectConvertedFromMetadataOutputRect:), (IMP)fauxPreviewLayerRectFromMetadataRect, rectFromRectTypes.UTF8String);
         }
         Class metadataClass = objc_getClass("AVCaptureMetadataOutput");
         if (metadataClass) {
@@ -1438,10 +1612,11 @@ void FauxInstallCaptureSession(void) {
             fauxReplaceInstanceMethod(movieClass, @selector(startRecordingToOutputFileURL:recordingDelegate:), (IMP)fauxVoidTwoArg, "v@:@@");
             fauxReplaceInstanceMethod(movieClass, @selector(stopRecording), (IMP)fauxSessionVoidNoArg, "v@:");
         }
-        // Ensure the fake connection class exists, then intercept manual AVCaptureConnection
-        // construction so apps wiring connections by hand (vision-camera v4 / NoConnections) get a
+        // Ensure the fake connection & input port classes exist, then intercept manual AVCaptureConnection
+        // construction so apps wiring connections by hand (thinCam / vision-camera v4 / NoConnections) get a
         // safe faux connection instead of a real one over a faux input port.
         fauxConnectionClass();
+        fauxInputPortClass();
         Class connClass = objc_getClass("AVCaptureConnection");
         if (connClass) {
             fauxReplaceInstanceMethod(connClass, @selector(initWithInputPort:videoPreviewLayer:), (IMP)fauxConnInitWithInputPortVideoPreviewLayer, "@@:@@");

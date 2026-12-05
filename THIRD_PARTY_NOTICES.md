@@ -8,6 +8,8 @@ This project incorporates third-party open-source components as listed below.
 - **Commit**: `aaa152ed0c07f79dff14945bcd38ddb25dbe5ed9`
 - **Included files**: `Guest/*`, `Shared/faux_wire.h`
 - **License**: MIT License
+- **Local modifications**:
+  - `Guest/SessionSwizzle.m`: Extended for manual-connection `AVCaptureVideoPreviewLayer` apps (such as `thinCam`) by returning a synthetic `FauxCaptureInputPort` from `-[AVCaptureDeviceInput ports]`, persisting `videoRotationAngle` on `FauxCaptureConnection`, and swizzling `initWithSessionWithNoConnection:`, `connection`, `isPreviewing` (with KVO notifications on `"previewing"`), and `layerRectConvertedFromMetadataOutputRect:` on `AVCaptureVideoPreviewLayer`.
 
 ```text
 MIT License
