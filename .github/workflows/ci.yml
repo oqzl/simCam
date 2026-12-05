@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  commit-and-hygiene:
+    name: Commit & Hygiene Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Conventional Commits
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            ./Scripts/validate-commits.sh --range "${PR_BASE}..${PR_HEAD}"
+          else
+            if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              ./Scripts/validate-commits.sh --range "${PUSH_BEFORE}..${PUSH_AFTER}"
+            elif git rev-parse --verify origin/main >/dev/null 2>&1 && [ "$(git rev-parse origin/main)" != "$(git rev-parse HEAD)" ]; then
+              ./Scripts/validate-commits.sh --range "origin/main..HEAD"
+            else
+              SUBJECT="$(git log -n 1 --format=%s HEAD)"
+              ./Scripts/validate-commits.sh --subject "$SUBJECT"
+            fi
+          fi
+
+      - name: Check repository hygiene
+        run: ./Scripts/check-hygiene.sh --tracked
+
+  macos-build-and-test:
+    name: macOS 15 Build & Test
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build and package SimCam.app
+        run: ./Scripts/package-app.sh
